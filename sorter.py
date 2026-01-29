@@ -9,8 +9,10 @@ import sys
 import shutil
 import subprocess
 import json
+import threading
 from pathlib import Path
-from typing import Tuple, Optional
+from typing import Tuple, Optional, List
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Try to import PIL for image processing
 try:
@@ -126,41 +128,108 @@ def get_file_dimensions(file_path: Path) -> Optional[Tuple[int, int]]:
         return None
 
 
+def process_single_file(
+    file_path: Path,
+    categories: dict,
+    copy_files: bool,
+    tolerance: float,
+    dry_run: bool,
+    print_lock: threading.Lock,
+    stats: dict,
+    total_files: int,
+    file_index: dict
+) -> None:
+    """Process a single media file efficiently."""
+    try:
+        # Skip files already in output folders
+        if file_path.parent.name in categories:
+            with print_lock:
+                stats['skipped'] += 1
+            return
+
+        # Get dimensions
+        dimensions = get_file_dimensions(file_path)
+        
+        if dimensions is None:
+            with print_lock:
+                stats['errors'] += 1
+            return
+
+        width, height = dimensions
+        orientation = determine_orientation(width, height, tolerance)
+        
+        # Determine destination
+        dest_dir = categories[orientation]
+        dest_path = dest_dir / file_path.name
+        
+        # Handle filename conflicts
+        if not dry_run:
+            counter = 1
+            while dest_path.exists():
+                stem = file_path.stem
+                suffix = file_path.suffix
+                dest_path = dest_dir / f"{stem}_{counter}{suffix}"
+                counter += 1
+        
+        with print_lock:
+            file_index['count'] += 1
+            progress = (file_index['count'] / total_files) * 100
+            
+            # File type indicator
+            ext = file_path.suffix.lower()
+            type_icon = "🎬" if ext in VIDEO_EXTENSIONS else "🖼️ "
+            
+            # Orientation icon
+            if orientation == LANDSCAPE:
+                orient_icon = "↔️ "
+            elif orientation == PORTRAIT:
+                orient_icon = "↕️ "
+            else:
+                orient_icon = "⬜"
+            
+            action = "Would copy" if dry_run else ("Copying" if copy_files else "Moving")
+            
+            print(f"[{file_index['count']}/{total_files}] ({progress:5.1f}%) {type_icon} {file_path.name}")
+            print(f"      {orient_icon} {orientation} ({width}x{height}) → {dest_path.parent.name}/")
+            
+            if not dry_run:
+                try:
+                    if copy_files:
+                        shutil.copy2(file_path, dest_path)
+                    else:
+                        shutil.move(file_path, dest_path)
+                except Exception as e:
+                    print(f"❌ Error during file operation: {e}")
+                    stats['errors'] += 1
+                    return
+
+            stats[orientation] += 1
+            
+    except Exception as e:
+        with print_lock:
+            print(f"❌ Error processing {file_path.name}: {e}")
+            stats['errors'] += 1
+
+
 def sort_media_files(
     source_dir: str,
     output_dir: Optional[str] = None,
     copy_files: bool = True,
     tolerance: float = 0.05,
-    dry_run: bool = False
+    dry_run: bool = False,
+    max_workers: int = 8
 ) -> dict:
     """
-    Sort media files by orientation.
-    
-    Args:
-        source_dir: Directory containing media files to sort
-        output_dir: Output directory (defaults to source_dir if not specified)
-        copy_files: If True, copy files. If False, move files.
-        tolerance: Tolerance for square detection (default 5%)
-        dry_run: If True, just show what would happen without doing it
-    
-    Returns:
-        Dictionary with sorting statistics
+    Sort media files by orientation using multi-threading.
     """
     source_path = Path(source_dir).resolve()
     
-    if not source_path.exists():
-        print(f"❌ Error: Source directory does not exist: {source_path}")
-        return {}
-    
-    if not source_path.is_dir():
-        print(f"❌ Error: Source path is not a directory: {source_path}")
+    if not source_path.exists() or not source_path.is_dir():
+        print(f"❌ Error: Invalid source directory: {source_path}")
         return {}
     
     # Set output directory
-    if output_dir:
-        output_path = Path(output_dir).resolve()
-    else:
-        output_path = source_path
+    output_path = Path(output_dir).resolve() if output_dir else source_path
     
     # Create output subdirectories
     categories = {
@@ -184,78 +253,39 @@ def sort_media_files(
     
     # Get all files in source directory
     all_extensions = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
-    media_files = [
+    media_files = sorted([
         f for f in source_path.iterdir() 
         if f.is_file() and f.suffix.lower() in all_extensions
-    ]
+    ])
     
     if not media_files:
         print(f"📂 No media files found in {source_path}")
         return stats
     
-    print(f"\n{'🔍 DRY RUN - ' if dry_run else ''}Processing {len(media_files)} file(s)...\n")
-    action = "Would copy" if dry_run else ("Copying" if copy_files else "Moving")
+    print(f"\n{'🔍 DRY RUN - ' if dry_run else ''}Processing {len(media_files)} file(s) using {max_workers} threads...\n")
     
-    for file_path in sorted(media_files):
-        try:
-            # Skip files already in output folders
-            if file_path.parent.name in [LANDSCAPE, PORTRAIT, SQUARE]:
-                stats['skipped'] += 1
-                continue
-            
-            # Get dimensions
-            dimensions = get_file_dimensions(file_path)
-            
-            if dimensions is None:
-                stats['errors'] += 1
-                continue
-            
-            width, height = dimensions
-            orientation = determine_orientation(width, height, tolerance)
-            
-            # Determine destination
-            dest_dir = categories[orientation]
-            dest_path = dest_dir / file_path.name
-            
-            # Handle filename conflicts
-            counter = 1
-            while dest_path.exists() and not dry_run:
-                stem = file_path.stem
-                suffix = file_path.suffix
-                dest_path = dest_dir / f"{stem}_{counter}{suffix}"
-                counter += 1
-            
-            # File type indicator
-            ext = file_path.suffix.lower()
-            if ext in IMAGE_EXTENSIONS:
-                type_icon = "🖼️ "
-            else:
-                type_icon = "🎬"
-            
-            # Orientation icon
-            if orientation == LANDSCAPE:
-                orient_icon = "↔️ "
-            elif orientation == PORTRAIT:
-                orient_icon = "↕️ "
-            else:
-                orient_icon = "⬜"
-            
-            print(f"  {type_icon} {file_path.name}")
-            print(f"      {orient_icon} {orientation} ({width}x{height})")
-            print(f"      {action} → {dest_path.parent.name}/")
-            print()
-            
-            if not dry_run:
-                if copy_files:
-                    shutil.copy2(file_path, dest_path)
-                else:
-                    shutil.move(file_path, dest_path)
-            
-            stats[orientation] += 1
-            
-        except Exception as e:
-            print(f"❌ Error processing {file_path.name}: {e}")
-            stats['errors'] += 1
+    print_lock = threading.Lock()
+    file_index = {'count': 0}
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(
+                process_single_file,
+                file_path,
+                categories,
+                copy_files,
+                tolerance,
+                dry_run,
+                print_lock,
+                stats,
+                len(media_files),
+                file_index
+            )
+            for file_path in media_files
+        ]
+        
+        for future in as_completed(futures):
+            future.result()
     
     return stats
 
@@ -355,6 +385,13 @@ Examples:
         help='Check dependencies and exit'
     )
     
+    parser.add_argument(
+        '--threads',
+        type=int,
+        default=8,
+        help='Number of threads for parallel processing (default: 8)'
+    )
+    
     args = parser.parse_args()
     
     # Header
@@ -391,7 +428,8 @@ Examples:
         output_dir=args.output,
         copy_files=not args.move,
         tolerance=args.tolerance,
-        dry_run=args.dry_run
+        dry_run=args.dry_run,
+        max_workers=args.threads
     )
     
     print_stats(stats, args.dry_run)
