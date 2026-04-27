@@ -11,7 +11,7 @@ import subprocess
 import json
 import threading
 from pathlib import Path
-from typing import Tuple, Optional, List
+from typing import Tuple, Optional, List, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Try to import PIL for image processing
@@ -128,18 +128,15 @@ def get_file_dimensions(file_path: Path) -> Optional[Tuple[int, int]]:
         return None
 
 
-def process_single_file(
-    file_path: Path,
-    categories: dict,
-    copy_files: bool,
-    tolerance: float,
-    dry_run: bool,
-    print_lock: threading.Lock,
-    stats: dict,
-    total_files: int,
-    file_index: dict
+    file_index: dict,
+    log_callback: Optional[Callable[[str], None]] = None
 ) -> None:
     """Process a single media file efficiently."""
+    def log(msg: str):
+        if log_callback:
+            log_callback(msg)
+        print(msg)
+
     try:
         # Skip files already in output folders
         if file_path.parent.name in categories:
@@ -189,8 +186,8 @@ def process_single_file(
             
             action = "Would copy" if dry_run else ("Copying" if copy_files else "Moving")
             
-            print(f"[{file_index['count']}/{total_files}] ({progress:5.1f}%) {type_icon} {file_path.name}")
-            print(f"      {orient_icon} {orientation} ({width}x{height}) → {dest_path.parent.name}/")
+            log(f"[{file_index['count']}/{total_files}] ({progress:5.1f}%) {type_icon} {file_path.name}")
+            log(f"      {orient_icon} {orientation} ({width}x{height}) → {dest_path.parent.name}/")
             
             if not dry_run:
                 try:
@@ -199,7 +196,7 @@ def process_single_file(
                     else:
                         shutil.move(file_path, dest_path)
                 except Exception as e:
-                    print(f"❌ Error during file operation: {e}")
+                    log(f"❌ Error during file operation: {e}")
                     stats['errors'] += 1
                     return
 
@@ -207,7 +204,7 @@ def process_single_file(
             
     except Exception as e:
         with print_lock:
-            print(f"❌ Error processing {file_path.name}: {e}")
+            log(f"❌ Error processing {file_path.name}: {e}")
             stats['errors'] += 1
 
 
@@ -217,7 +214,8 @@ def sort_media_files(
     copy_files: bool = True,
     tolerance: float = 0.05,
     dry_run: bool = False,
-    max_workers: int = 8
+    max_workers: int = 8,
+    log_callback: Optional[Callable[[str], None]] = None
 ) -> dict:
     """
     Sort media files by orientation using multi-threading.
@@ -225,6 +223,8 @@ def sort_media_files(
     source_path = Path(source_dir).resolve()
     
     if not source_path.exists() or not source_path.is_dir():
+        if log_callback:
+            log_callback(f"❌ Error: Invalid source directory: {source_path}")
         print(f"❌ Error: Invalid source directory: {source_path}")
         return {}
     
@@ -259,10 +259,16 @@ def sort_media_files(
     ])
     
     if not media_files:
-        print(f"📂 No media files found in {source_path}")
+        msg = f"📂 No media files found in {source_path}"
+        if log_callback:
+            log_callback(msg)
+        print(msg)
         return stats
     
-    print(f"\n{'🔍 DRY RUN - ' if dry_run else ''}Processing {len(media_files)} file(s) using {max_workers} threads...\n")
+    msg = f"\n{'🔍 DRY RUN - ' if dry_run else ''}Processing {len(media_files)} file(s) using {max_workers} threads...\n"
+    if log_callback:
+        log_callback(msg)
+    print(msg)
     
     print_lock = threading.Lock()
     file_index = {'count': 0}
@@ -279,7 +285,8 @@ def sort_media_files(
                 print_lock,
                 stats,
                 len(media_files),
-                file_index
+                file_index,
+                log_callback
             )
             for file_path in media_files
         ]
